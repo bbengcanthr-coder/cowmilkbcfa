@@ -153,7 +153,7 @@ svg{display:block}
     </div>
   </div>
 </div>
-<div id="load"><div><img src="logo.png" alt=""><p><i></i><i></i><i></i></p><p id="err">เบราว์เซอร์นี้เปิด 3D ไม่ได้</p></div></div>
+<div id="load"><div><img src="logo.png" alt=""><p><i></i><i></i><i></i></p><p id="err"></p></div></div>
 
 <script type="importmap">{"imports":{"three":"./three.module.min.js","three/addons/":"./jsm/"}}</script>
 <script type="module">
@@ -513,11 +513,11 @@ function rebuildTargetList() {
   toppings.forEach(o => o.traverse(m => { if (m.isMesh && !m.userData.noHit) targets.push(m); }));
 }
 const ray = new THREE.Raycaster(), ndc = new THREE.Vector2(), _inv = new THREE.Matrix4();
-function hitDrink(px, py, exclude) {
+function hitDrink(px, py, exclude, noFall) {
   ndc.set(px / innerWidth * 2 - 1, -(py / innerHeight) * 2 + 1);
   ray.setFromCamera(ndc, camera);
   let hs = ray.intersectObjects(targets, false).filter(h => h.object !== exclude);
-  if (!hs.length) hs = ray.intersectObjects(fallTargets, false);
+  if (!hs.length && !noFall) hs = ray.intersectObjects(fallTargets, false);
   for (const h of hs) {
     if (exclude && h.object === exclude) continue;
     const n = h.face.normal.clone().transformDirection(h.object.matrixWorld);
@@ -526,6 +526,12 @@ function hitDrink(px, py, exclude) {
     return { p: h.point.clone().applyMatrix4(_inv), n: n.transformDirection(_inv), obj: h.object };
   }
   return null;
+}
+// cream may only land on the drink itself (milk, rim, cream, toppings) – never the floor/coaster/outside of the glass
+function hitCream(px, py, exclude) {
+  const h = hitDrink(px, py, exclude, true);
+  if (!h || !cup) return h;
+  return Math.hypot(h.p.x, h.p.z) <= cup.outR + 0.03 ? h : null;
 }
 
 // ================= piping tip profiles
@@ -672,7 +678,9 @@ class Stroke {
   fscale(i) {
     const S = this.s[i]; if (S.fx >= 0) return S.fx;
     const tip = this.tip, z = this.size;
-    let m = S.sc * smooth(0, z * 1.0, S.aT);
+    // rounded (dome) start instead of a cone-shaped point
+    const t0 = clamp(S.aT / (z * 0.9), 0, 1);
+    let m = S.sc * Math.sqrt(t0 * (2 - t0));
     if (tip.pulse) {
       const ph = ((S.aH / (tip.pulse[0] * z)) % 1 + 1) % 1;
       const f = Math.pow(Math.sin(PI * Math.pow(ph, 0.6)), 1.1);
@@ -763,8 +771,13 @@ class Stroke {
     const n = this.s.length;
     if (n < 2) return false;
     const last = this.s[n - 1], f = this.F[n - 1] || this.frame(n - 1);
-    const dir = f.T.clone().lerp(last.n, 0.7).normalize(), base = this.fscale(n - 1), K = 7, z = this.size;
-    for (let j = 1; j <= K; j++) { this.aT += z * 0.2; this.push(_d.copy(last.p).addScaledVector(dir, z * 0.2 * j * Math.max(0.5, base)), last.n, 0, base * Math.pow(1 - j / K, 0.75)); }
+    // soft rounded end cap (quarter-circle profile) instead of a long tapered point
+    const dir = f.T.clone().lerp(last.n, 0.25).normalize(), base = this.fscale(n - 1), K = 8, z = this.size;
+    const R = Math.max(0.35, base) * z * Math.min(1, this.prof.rMax) * 0.8;
+    for (let j = 1; j <= K; j++) {
+      const a = j / K * PI / 2; this.aT += R / K;
+      this.push(_d.copy(last.p).addScaledVector(dir, R * Math.sin(a)), last.n, 0, base * Math.max(0.001, Math.cos(a)));
+    }
     this.refresh(n - 2); this.trim(); this.buildProxy(); this.done = true;
     return true;
   }
@@ -954,6 +967,40 @@ function mkStraw(len = 2.0) {
   const ring = at(mesh(new THREE.TorusGeometry(0.034, 0.004, 6, 22).rotateX(PI / 2), m, false), 0, len, 0);
   return G(s, ring);
 }
+// candy cane: red/white helical stripes with a thin red pinstripe
+const caneTex = canvasTex(128, 128, (x, w, h) => {
+  x.fillStyle = '#fffaf4'; x.fillRect(0, 0, w, h);
+  const band = (x0, bw, c) => { x.fillStyle = c; for (const o of [-w, 0, w]) { x.beginPath(); x.moveTo(x0 + o, 0); x.lineTo(x0 + bw + o, 0); x.lineTo(x0 + bw + o + w, h); x.lineTo(x0 + o + w, h); x.closePath(); x.fill(); } };
+  band(0, w * 0.4, '#e3162f'); band(w * 0.56, w * 0.07, '#e3162f'); band(w * 0.75, w * 0.07, '#e3162f');
+}, [1, 1]);
+const caneMat = new THREE.MeshPhysicalMaterial({ map: caneTex, roughness: 0.16, clearcoat: 1, clearcoatRoughness: 0.06 });
+function mkCandyCane() {
+  const pts = [], top = 0.4, r = 0.052;
+  for (let i = 0; i <= 8; i++) pts.push(new V3(0, top * i / 8, 0));
+  for (let i = 1; i <= 12; i++) { const a = PI - i / 12 * PI; pts.push(new V3(r + Math.cos(a) * r, top + Math.sin(a) * r, 0)); }
+  pts.push(new V3(r * 2, top - 0.035, 0));
+  const curve = new THREE.CatmullRomCurve3(pts), tr = 0.017, L = curve.getLength();
+  const t = caneTex.clone(); t.needsUpdate = true; t.repeat.set(L / 0.055, 1);
+  const m = caneMat.clone(); m.map = t;
+  const g = G(mesh(new THREE.TubeGeometry(curve, 120, tr, 18), m));
+  for (const u of [0, 1]) g.add(at(mesh(sph(tr, 18, 12), m, false), ...curve.getPointAt(u).toArray()));
+  return g;
+}
+// chisel-tip permanent marker (used as a tool to write on the glass)
+function mkMarker(col) {
+  const g = new THREE.Group();
+  const nibGeo = new THREE.BoxGeometry(0.026, 0.05, 0.011, 1, 1, 1), np = nibGeo.attributes.position;
+  for (let i = 0; i < np.count; i++) if (np.getY(i) < 0) np.setY(i, np.getY(i) + np.getX(i) * 0.9);
+  nibGeo.computeVertexNormals(); nibGeo.translate(0, 0.037, 0);
+  g.add(mesh(nibGeo, mat(col, { roughness: 0.9 })));
+  g.add(at(mesh(new THREE.CylinderGeometry(0.02, 0.04, 0.06, 22), mat('#cfd4db', { roughness: 0.35 })), 0, 0.085, 0));
+  g.add(at(mesh(new THREE.CylinderGeometry(0.05, 0.05, 0.4, 28), glossy('#f7f8fa')), 0, 0.315, 0));
+  g.add(at(mesh(new THREE.CylinderGeometry(0.0505, 0.0505, 0.12, 28), glossy(col)), 0, 0.3, 0));
+  g.add(at(mesh(new THREE.CylinderGeometry(0.0508, 0.0508, 0.012, 28), mat('#ffffff', { roughness: 0.3 })), 0, 0.37, 0));
+  const cap = mesh(rcyl(0.054, 0.1, 0.022, 28), glossy(col)); cap.position.y = 0.5; g.add(cap);
+  g.add(at(mesh(new RoundedBoxGeometry(0.014, 0.13, 0.012, 2, 0.005), glossy(col)), 0, 0.53, 0.058));
+  return g;
+}
 // scatter pools
 const SPR_COL = ['#ff6fa3', '#ffd23f', '#6fd6ff', '#9b7bff', '#7be0a0', '#ff9f5a', '#ffffff'];
 const POOLS = {
@@ -989,11 +1036,14 @@ const TOPS = [
   { id: 'wafer', make: mkWafer, up: 0.85, face: true, tilt: 0.38, sink: 0.12, snd: 'plip' },
   { id: 'pocky', make: mkPocky, up: 0.85, face: true, tilt: 0.42, sink: 0.1, snd: 'plip' },
   { id: 'lolli', make: mkLolli, up: 0.85, face: true, tilt: 0.25, sink: 0.12, snd: 'plip' },
+  { id: 'candycane', te: 0.3, ta: 0.0, make: mkCandyCane, up: 0.85, face: true, tilt: 0.32, sink: 0.11, snd: 'plip' },
   { id: 'blueberry', make: mkBlueberry, up: 0.9, sink: 0.01, snd: 'plip' },
   { id: 'mint', te: 1.0, make: mkMint, up: 0.6, sink: 0.004, snd: 'plip' },
   { id: 'banana', te: 0.9, make: mkBanana, up: 0.5, tilt: 0.3, sink: 0.01, snd: 'plip' },
   { id: 'chocolate', make: mkChoco, up: 0.8, face: true, tilt: -0.3, sink: 0.04, snd: 'boing' },
-  { id: 'straw', straw: true, make: () => mkStraw(0.42) }
+  { id: 'straw', straw: true, make: () => mkStraw(0.42) },
+  { id: 'marker_blue', marker: '#1c3fa6', make: () => mkMarker('#1c3fa6') },
+  { id: 'marker_black', marker: '#141414', make: () => mkMarker('#141414') }
 ];
 
 // ================= machine (stainless steel milk dispenser)
@@ -1112,13 +1162,13 @@ function resetDrink() {
   strokes.splice(0).forEach(s => { deco.remove(s.mesh); s.dispose(); });
   toppings.splice(0).forEach(o => { deco.remove(o); o.traverse(m => m.geometry && m.geometry.dispose && !m.userData.shared && m.geometry.dispose()); });
   for (const k in POOLS) { POOLS[k].m.count = 0; POOLS[k].anim = []; }
-  undoStack.length = 0; tankMilk.forEach(t => t.scale.y = 0.66); spin.rotation.y = 0;
+  undoStack.length = 0; tankMilk.forEach(t => t.scale.y = 0.66); spin.rotation.y = 0; clearInk();
   updateTargets(); updateUndo();
 }
 function selectCup(i) {
   cupIndex = i;
   if (cup) { cupHolder.remove(cup.group); }
-  cup = buildCup(CUP_DEFS[i]); cupHolder.add(cup.group);
+  cup = buildCup(CUP_DEFS[i]); cupHolder.add(cup.group); buildInk();
   rebuildFallback(); resetDrink();
 }
 function updateUndo() { $('#undo').classList.toggle('dim', !undoStack.length); }
@@ -1185,6 +1235,100 @@ function addDrip(st, S) {
   const b = mesh(sph(st.size * 0.72, 12, 10), st.mesh.material); b.position.copy(p).add(new V3(out.x * 0.6, -L, out.z * 0.6)); b.scale.y = 1.25; st.mesh.add(b);
 }
 
+// ================= permanent marker ink on the glass (chisel tip)
+const INK_W = 2048, INK_H = 1024, INK_A = 0.9;
+const mkCv = () => { const c = document.createElement('canvas'); c.width = INK_W; c.height = INK_H; return [c, c.getContext('2d')]; };
+const [inkCv, inkCx] = mkCv(), [inkBase, inkBx] = mkCv(), [inkScr, inkSx] = mkCv();
+const inkTex = new THREE.CanvasTexture(inkCv); inkTex.colorSpace = THREE.SRGBColorSpace; inkTex.anisotropy = 8; inkTex.wrapS = THREE.RepeatWrapping;
+// subtle felt-ink unevenness (alpha 0.82–1) so it reads as ink, not paint
+const inkGrain = canvasTex(256, 256, (x, w, h) => {
+  x.fillStyle = '#ffffff'; x.fillRect(0, 0, w, h);
+  for (let i = 0; i < 900; i++) { const v = 205 + Math.random() * 50 | 0; x.fillStyle = `rgba(${v},${v},${v},.5)`; x.fillRect(Math.random() * w, Math.random() * h, rand(6, 40), rand(1, 3)); }
+}, [10, 6]);
+inkGrain.colorSpace = THREE.NoColorSpace;
+const inkMatF = new THREE.MeshPhysicalMaterial({ map: inkTex, alphaMap: inkGrain, transparent: true, depthWrite: false, roughness: 0.4, clearcoat: 0.35, clearcoatRoughness: 0.35, side: THREE.FrontSide });
+const inkMatB = inkMatF.clone(); inkMatB.side = THREE.BackSide; inkMatB.opacity = 0.85;
+let ink = null; const inkStrokes = [];
+// chisel nib in surface space (metres-ish world units): width 0.026, thickness 0.0055, held at 45°
+const NIB = (() => { const a = PI / 4, w = 0.013, t = 0.00275, ax = Math.cos(a) * w, ay = Math.sin(a) * w, bx = -Math.sin(a) * t, by = Math.cos(a) * t; return [[ax + bx, ay + by], [ax - bx, ay - by], [-ax - bx, -ay - by], [-ax + bx, -ay + by]]; })();
+function buildInk() {
+  if (ink) { ink.group.parent && ink.group.parent.remove(ink.group); ink.geo.dispose(); }
+  const src = spline2(cup.def.outer, 160).reverse(), cum = [0];
+  for (let i = 1; i < src.length; i++) cum.push(cum[i - 1] + src[i].distanceTo(src[i - 1]));
+  const L = cum[cum.length - 1], N = 140, pts = [];
+  let j = 1;
+  for (let k = 0; k < N; k++) {
+    const s = k / (N - 1) * L; while (j < src.length - 1 && cum[j] < s) j++;
+    const a = src[j - 1], b = src[j], t = (s - cum[j - 1]) / Math.max(1e-6, cum[j] - cum[j - 1]);
+    const tx = b.x - a.x, ty = b.y - a.y, d = Math.hypot(tx, ty) || 1;
+    pts.push(v2(lerp(a.x, b.x, t) + ty / d * 0.004, lerp(a.y, b.y, t) - tx / d * 0.004));
+  }
+  const geo = new THREE.LatheGeometry(pts, 96);
+  const front = new THREE.Mesh(geo, inkMatF), back = new THREE.Mesh(geo, inkMatB);
+  front.renderOrder = 3; back.renderOrder = 0; front.userData.noHit = back.userData.noHit = true;
+  const group = G(back, front); cup.group.add(group);
+  ink = { group, geo, front, L };
+}
+function inkHull(p) {
+  p.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const cr = (o, a, b) => (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]), lo = [], up = [];
+  for (const q of p) { while (lo.length > 1 && cr(lo[lo.length - 2], lo[lo.length - 1], q) <= 0) lo.pop(); lo.push(q); }
+  for (let i = p.length - 1; i >= 0; i--) { const q = p[i]; while (up.length > 1 && cr(up[up.length - 2], up[up.length - 1], q) <= 0) up.pop(); up.push(q); }
+  lo.pop(); up.pop(); return lo.concat(up);
+}
+// draws the chisel nib swept from A to B (B optional) – exact sweep of the flat tip, so line width depends on direction
+function inkSeg(cx, col, A, B) {
+  const P = [A]; if (B) { let bx = B.x; while (bx - A.x > INK_W / 2) bx -= INK_W; while (bx - A.x < -INK_W / 2) bx += INK_W; P.push({ x: bx, y: B.y, sx: B.sx, sy: B.sy }); }
+  const pts = []; for (const q of P) for (const [nx, ny] of NIB) pts.push([q.x + nx * q.sx, q.y - ny * q.sy]);
+  const h = inkHull(pts); let mn = 1e9, mx = -1e9; for (const q of h) { mn = Math.min(mn, q[0]); mx = Math.max(mx, q[0]); }
+  cx.fillStyle = col;
+  for (const off of [0, mn < 0 ? INK_W : null, mx > INK_W ? -INK_W : null]) {
+    if (off === null) continue;
+    cx.beginPath(); h.forEach((q, i) => i ? cx.lineTo(q[0] + off, q[1]) : cx.moveTo(q[0] + off, q[1])); cx.closePath(); cx.fill();
+  }
+}
+function inkCompose() {
+  inkCx.clearRect(0, 0, INK_W, INK_H); inkCx.drawImage(inkBase, 0, 0);
+  inkCx.globalAlpha = INK_A; inkCx.drawImage(inkScr, 0, 0); inkCx.globalAlpha = 1; inkTex.needsUpdate = true;
+}
+function inkCommit() { inkBx.globalAlpha = INK_A; inkBx.drawImage(inkScr, 0, 0); inkBx.globalAlpha = 1; inkSx.clearRect(0, 0, INK_W, INK_H); inkCompose(); }
+function inkReplay(s) { for (const path of s.paths) path.forEach((q, i) => inkSeg(inkSx, s.col, i ? path[i - 1] : q, i ? q : null)); }
+function redrawInk() { inkBx.clearRect(0, 0, INK_W, INK_H); inkSx.clearRect(0, 0, INK_W, INK_H); for (const s of inkStrokes) { inkReplay(s); inkCommit(); } inkCompose(); }
+function clearInk() { inkStrokes.length = 0; inkBx.clearRect(0, 0, INK_W, INK_H); inkSx.clearRect(0, 0, INK_W, INK_H); inkCompose(); }
+function hitInk(px, py) {
+  if (!ink) return null;
+  ndc.set(px / innerWidth * 2 - 1, -(py / innerHeight) * 2 + 1); ray.setFromCamera(ndc, camera);
+  const h = ray.intersectObject(ink.front, false)[0]; if (!h || !h.uv) return null;
+  const occ = targets.filter(t => t !== milkTarget && t !== rimTarget);
+  const o = ray.intersectObjects(occ, false)[0]; if (o && o.distance < h.distance - 0.01) return null;
+  _inv.copy(cupRoot.matrixWorld).invert();
+  const p = h.point.clone().applyMatrix4(_inv), r = Math.max(0.02, Math.hypot(p.x, p.z));
+  return { p, wp: h.point.clone(), wn: h.face.normal.clone().transformDirection(h.object.matrixWorld), x: (((h.uv.x % 1) + 1) % 1) * INK_W, y: (1 - h.uv.y) * INK_H, sx: INK_W / (TAU * r), sy: INK_H / ink.L };
+}
+function inkFeed(w, h) {
+  if (!w.cur || !w.last) { w.cur = [{ x: h.x, y: h.y, sx: h.sx, sy: h.sy }]; w.s.paths.push(w.cur); inkSeg(inkSx, w.s.col, w.cur[0]); w.last = h; inkCompose(); return 0; }
+  if (h.p.distanceTo(w.last.p) > 0.2) { w.cur = null; return inkFeed(w, h); } // jumped (e.g. across the handle): lift the pen
+  const d = h.p.distanceTo(w.last.p); if (d < 0.0015) return 0;
+  const q = { x: h.x, y: h.y, sx: h.sx, sy: h.sy }; inkSeg(inkSx, w.s.col, w.cur[w.cur.length - 1], q); w.cur.push(q); w.last = h; inkCompose(); return d;
+}
+function inkEnd(w) {
+  if (!w.s.paths.length) return;
+  inkCommit(); inkStrokes.push(w.s); undoStack.push({ k: 'ink', s: w.s }); updateUndo();
+}
+// floating marker that follows the pointer on the glass
+const pens = new Map(), penRoot = new THREE.Group(); penRoot.visible = false; scene.add(penRoot);
+function showPen(col, h, down) {
+  let p = pens.get(col); if (!p) { p = mkMarker(col); p.traverse(m => { if (m.isMesh) m.castShadow = false; }); pens.set(col, p); penRoot.add(p); }
+  pens.forEach((o, c) => o.visible = c === col);
+  const right = new V3(1, 0, 0).applyQuaternion(camera.quaternion); right.y = 0; right.normalize();
+  const axis = h.wn.clone().multiplyScalar(0.55).add(new V3(0, 0.6, 0)).addScaledVector(right, 0.55).normalize(); // leaned right like a right-handed grip
+  penRoot.quaternion.setFromUnitVectors(UP, axis);
+  const tip = h.wp.clone().addScaledVector(h.wn, down ? 0.001 : 0.025);
+  if (!penRoot.userData.p) penRoot.userData.p = tip.clone();
+  penRoot.userData.p.lerp(tip, down ? 1 : 0.5); penRoot.position.copy(penRoot.userData.p); penRoot.visible = true;
+}
+let markerSnd = null;
+
 // ================= UI build
 const flavorSVG = (body, cap, extra) => `<svg viewBox="0 0 48 48"><rect x="16" y="2" width="16" height="7" rx="3" fill="${cap}" stroke="#6b3a24" stroke-width="2"/><path d="M18 9h12v5l5 6v22a4 4 0 0 1-4 4H17a4 4 0 0 1-4-4V20l5-6z" fill="${body}" stroke="#6b3a24" stroke-width="2.4" stroke-linejoin="round"/><rect x="13" y="24" width="22" height="12" fill="#fff" opacity=".9"/>${extra}</svg>`;
 const FL_EXTRA = [
@@ -1206,6 +1350,30 @@ CREAMS.forEach((c, i) => {
   const b = document.createElement('button'); b.className = 'sw' + (i === curCream ? ' on' : ''); b.style.background = c.c[0]; b.setAttribute('aria-label', 'cream ' + (i + 1));
   b.onclick = () => { curCream = i; [...colEl.children].forEach((x, j) => x.classList.toggle('on', j === i)); bagCream.material = mat(c.c[0], { roughness: 0.55 }); SFX.tap(); };
   colEl.appendChild(b);
+});
+// ================= item rows: drag with the mouse / mouse wheel to scroll sideways (touch scrolls natively)
+document.querySelectorAll('#tray .row').forEach(row => {
+  const canScroll = () => row.scrollWidth > row.clientWidth + 2;
+  row.addEventListener('wheel', e => {
+    if (!canScroll()) return;
+    const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY; if (!d) return;
+    e.preventDefault(); row.scrollLeft += d * (e.deltaMode === 1 ? 32 : 1);
+  }, { passive: false });
+  let drag = null, moved = false;
+  row.addEventListener('pointerdown', e => {
+    moved = false;
+    if (e.pointerType === 'touch' || e.button !== 0 || !canScroll() || e.target.closest('.fl')) return;
+    drag = { x: e.clientX, s: row.scrollLeft, id: e.pointerId };
+  });
+  row.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x;
+    if (!moved && Math.abs(dx) > 6) { moved = true; row.style.scrollSnapType = 'none'; row.style.cursor = 'grabbing'; try { row.setPointerCapture(e.pointerId); } catch (_) { } }
+    if (moved) row.scrollLeft = drag.s - dx;
+  });
+  const end = e => { if (!drag || e.pointerId !== drag.id) return; drag = null; row.style.cursor = ''; row.style.scrollSnapType = ''; };
+  row.addEventListener('pointerup', end); row.addEventListener('pointercancel', end); row.addEventListener('lostpointercapture', end);
+  row.addEventListener('click', e => { if (moved) { e.stopPropagation(); e.preventDefault(); moved = false; } }, true);
 });
 function selectItem(row, i) { [...row.children].forEach((x, j) => x.classList.toggle('on', j === i)); const el = row.children[i]; if (el) el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' }); }
 
@@ -1332,7 +1500,7 @@ function buildThumbs() {
     if (def.pool) {
       const P = POOLS[def.pool]; obj = new THREE.Group();
       for (let k = 0; k < 16; k++) { const m = mesh(P.geo, P.mat.clone()); m.material.color.set(pick(P.colors)); const a = rand(0, TAU), r = Math.sqrt(Math.random()) * 0.07; m.position.set(Math.cos(a) * r, rand(0, 0.02), Math.sin(a) * r); m.rotation.set(P.lie ? PI / 2 : rand(-0.3, 0.3), rand(0, TAU), P.flat ? 0 : rand(-0.3, 0.3)); if (P.flat) m.rotation.x = -PI / 2 + rand(-0.4, 0.4); obj.add(m); }
-    } else { obj = def.make(); if (def.straw) obj.rotation.z = -0.6; }
+    } else { obj = def.make(); if (def.straw) obj.rotation.z = -0.6; if (def.marker) obj.rotation.set(0.2, 0, -0.75); }
     const url = renderThumb(obj, def.te ?? (def.pool ? 0.8 : 0.35), def.ta ?? (def.face ? 0.25 : 0.5));
     const b = document.createElement('button'); b.className = 'it' + (i === curTop ? ' on' : ''); b.setAttribute('aria-label', def.id);
     b.innerHTML = `<img alt="" src="${url}">`;
@@ -1409,7 +1577,7 @@ function go(s) {
   mY.want = s === ST.MILK ? 0 : 7;
   dX.want = s === ST.MILK ? TAPX[curFlavor] : 0; dY.want = s === ST.MILK ? TRAY_H : 0;
   if (s !== ST.MILK && prev === ST.MILK) dX.x = dX.want;
-  bag.visible = false;
+  bag.visible = false; penRoot.visible = false;
   if (s === ST.CREAM || s === ST.TOP) updateTargets();
   if (s === ST.DONE) { spinOn = false; burstConfetti(); SFX.fanfare(); vibrate(30); }
   if (s === ST.MILK && prev !== ST.MILK) setTimeout(() => SFX.moo(), 350);
@@ -1490,13 +1658,21 @@ canvas.addEventListener('pointerdown', e => {
   }
   if ((e.button === 1 || e.button === 2) && stage >= ST.CREAM) { work = { kind: 'orbit', x: e.clientX, y: e.clientY }; return; }
   if (stage === ST.CREAM) {
-    const h = hitDrink(x, y);
+    const h = hitCream(x, y);
     if (h) { work = { kind: 'pipe', stroke: null, id: e.pointerId }; squeezeStart(); vibrate(8); }
     else work = { kind: 'orbit', x: e.clientX, y: e.clientY };
     return;
   }
   if (stage === ST.TOP) {
-    const def = TOPS[curTop], h = hitDrink(x, y);
+    const def = TOPS[curTop];
+    if (def.marker) {
+      const hi = hitInk(x, y);
+      if (!hi) { work = { kind: 'orbit', x: e.clientX, y: e.clientY }; return; }
+      work = { kind: 'marker', s: { col: def.marker, paths: [] }, cur: null, last: null };
+      markerSnd = loopNoise([{ type: 'bandpass', f: 2800, q: 1.4 }, { type: 'bandpass', f: 900, q: 3 }]); SFX.tap(); vibrate(6);
+      return;
+    }
+    const h = hitDrink(x, y);
     if (!h) { work = { kind: 'orbit', x: e.clientX, y: e.clientY }; return; }
     if (def.pool) { scatter(def.pool, x, y, POOLS[def.pool].per); work = { kind: 'scatter', t: 0 }; }
     else if (def.sauce) { work = { kind: 'sauce', stroke: null }; sauceSnd = loopNoise([{ type: 'lowpass', f: 500, q: 3 }]); }
@@ -1523,6 +1699,7 @@ function endPointerWork() {
   if (!work) return;
   if (work.kind === 'pipe') { finishStroke(work, 'stroke'); squeezeStop(); }
   if (work.kind === 'sauce') { finishStroke(work, 'stroke'); if (sauceSnd) { sauceSnd.stop(); sauceSnd = null; } }
+  if (work.kind === 'marker') { inkEnd(work); if (markerSnd) { markerSnd.stop(); markerSnd = null; } }
   if (work.kind === 'pour') stopPour();
   work = null;
 }
@@ -1544,8 +1721,13 @@ canvas.addEventListener('wheel', e => { e.preventDefault(); if (stage >= ST.CREA
 function updateWork(dt) {
   if (stage === ST.CREAM) {
     const tip = TIPS[curTip];
-    const h = hover || work ? hitDrink(lastPX, lastPY, work && work.stroke ? work.stroke.proxy : null) : null;
+    const h = hover || work ? hitCream(lastPX, lastPY, work && work.stroke ? work.stroke.proxy : null) : null;
     if (work && work.kind === 'pipe') {
+      // a big jump (e.g. from the cream down to the milk, or across the cup) starts a new stroke instead of bridging through the air
+      if (h && work.stroke && work.stroke.sm) {
+        const st = work.stroke;
+        if (Math.abs(h.p.y - st.sm.y) > st.size * 2.5 || h.p.distanceTo(st.sm) > st.size * 8) finishStroke(work);
+      }
       if (h) {
         if (!work.stroke) { work.stroke = new Stroke(tip, CREAM_MAT, 1.25, CREAMS[curCream]); deco.add(work.stroke.mesh); }
         work.stroke.feed(h.p, h.n, dt);
@@ -1564,6 +1746,16 @@ function updateWork(dt) {
     } else { bag.visible = false; bag.userData.p = null; }
     bag.rotation.set(-0.42, 0, -0.32);
   }
+  if (stage === ST.TOP && TOPS[curTop].marker) {
+    const drawing = work && work.kind === 'marker';
+    const hi = hover || drawing ? hitInk(lastPX, lastPY) : null;
+    if (hi) showPen(TOPS[curTop].marker, hi, drawing); else { penRoot.visible = false; penRoot.userData.p = null; }
+    if (drawing) {
+      let d = 0;
+      if (hi) d = inkFeed(work, hi); else work.last = null;
+      if (markerSnd) { const t = now(), v = clamp(d / Math.max(dt, 1e-3) / 1.5, 0, 1); markerSnd.nodes[0].g.gain.setTargetAtTime(v * 0.22, t, 0.03); markerSnd.nodes[1].g.gain.setTargetAtTime(v * 0.1, t, 0.03); markerSnd.nodes[0].f.frequency.setTargetAtTime(2400 + Math.random() * 900, t, 0.02); }
+    }
+  } else penRoot.visible = false;
   if (stage === ST.TOP && work) {
     if (work.kind === 'scatter') { work.t += dt; if (work.t > 0.07) { work.t = 0; scatter(TOPS[curTop].pool, lastPX, lastPY, Math.ceil(POOLS[TOPS[curTop].pool].per / 2)); } }
     if (work.kind === 'sauce') {
@@ -1591,6 +1783,7 @@ $('#undo').onclick = () => {
   const a = undoStack.pop(); if (!a) return; SFX.undo();
   if (a.k === 'stroke') { deco.remove(a.s.mesh); a.s.dispose(); strokes.splice(strokes.indexOf(a.s), 1); }
   if (a.k === 'top') { deco.remove(a.o); toppings.splice(toppings.indexOf(a.o), 1); }
+  if (a.k === 'ink') { inkStrokes.splice(inkStrokes.indexOf(a.s), 1); redrawInk(); }
   if (a.k === 'pool') { const P = POOLS[a.pool]; P.m.count = Math.max(0, P.m.count - a.n); P.anim = P.anim.filter(x => x.i < P.m.count); }
   rebuildTargetList(); updateUndo();
 };
@@ -1621,12 +1814,12 @@ function snapshot() {
   const [t, R] = camFor(ST.DONE);
   const ins = { t: H * 0.32, b: H * 0.04 };
   placeCam(cam, { t, R, elev: 0.24, zoom: 1 }, W, H, ins);
-  const vis = [bag.visible, confetti.visible, ripple.visible]; bag.visible = confetti.visible = ripple.visible = false;
+  const vis = [bag.visible, confetti.visible, ripple.visible, penRoot.visible]; bag.visible = confetti.visible = ripple.visible = penRoot.visible = false;
   renderer.setPixelRatio(1); renderer.setSize(W, H, false);
   renderer.render(scene, cam);
   x.drawImage(renderer.domElement, 0, 0, W, H);
   renderer.setPixelRatio(DPR); renderer.setSize(innerWidth, innerHeight, false);
-  [bag.visible, confetti.visible, ripple.visible] = vis;
+  [bag.visible, confetti.visible, ripple.visible, penRoot.visible] = vis;
   if (logoImg.complete && logoImg.naturalWidth) { const lw = W * 0.82, lh = lw * logoImg.naturalHeight / logoImg.naturalWidth; x.drawImage(logoImg, (W - lw) / 2, H * 0.035, lw, lh); }
   return new Promise(r => c2.toBlob(r, 'image/png'));
 }
